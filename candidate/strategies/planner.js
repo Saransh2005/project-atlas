@@ -5,6 +5,7 @@
  * the headless CLI and the browser 3D dashboard.
  */
 
+// Step 1: ATLAS-6R physical joint limits, velocity/acceleration caps, and per-move dispatch overhead
 const JOINT_LIMITS = [
   [-2.9671, 2.9671],
   [-1.7453, 2.0944],
@@ -72,7 +73,7 @@ export function estimatePathCost(waypoints, speedScale = 1.0) {
   }
   return cost;
 }
-//-----------------------------------
+// Step 2: Swept-collision helpers wrapping tools.checkCollision for segments and single postures
 export function isSegmentFree(tools, fromJoints, toJoints, safetyMargin = 0) {
   const res = tools.checkCollision({ fromJoints, toJoints }, { safetyMargin });
   return Boolean(res.ok && !res.data.colliding);
@@ -82,10 +83,10 @@ export function isConfigFree(tools, joints, safetyMargin = 0) {
   const res = tools.checkCollision(joints, { safetyMargin });
   return Boolean(res.ok && !res.data.colliding);
 }
-//---------------------------------
 /**
  * Select the fastest collision-free IK branch for a Cartesian target pose.
  */
+// Step 3: Evaluate all IK branches across candidate yaws and return the lowest-cost collision-free posture
 export function selectBestTargetIK(tools, targetPos, yawCandidates, seedJoints) {
   let best = null;
   let bestCost = Infinity;
@@ -174,6 +175,7 @@ export function selectApproachAndTargetIK(tools, approachPos, targetPos, yaw, se
   return { ok: true, approachJoints: best.approachJoints, targetJoints: best.targetJoints };
 }
 
+// Step 4: Extract obstacle bounding cylinders/heights from env.obstacles for dynamic via-point generation
 function summarizeObstacles(env) {
   let maxTopZ = 0;
   const items = [];
@@ -290,10 +292,11 @@ function buildCandidateViaJoints(tools, startQ, goalQ, env, yaw) {
     }
   }
 
+  // Step 5: Combine joint-space mid-postures and deduplicated Cartesian via-points solved via IK
   const viaJoints = [];
   const seen = new Set();
 
-  // Joint-space mid-postures
+  // 5a. Joint-space mid-postures seeded between startQ and goalQ
   const midJ1 = 0.5 * (startQ[0] + goalQ[0]);
   const midJoints = startQ.map((v, i) => 0.5 * (v + goalQ[i]));
   const jointSeeds = [
@@ -310,6 +313,7 @@ function buildCandidateViaJoints(tools, startQ, goalQ, env, yaw) {
     }
   }
 
+  // 5b. Solve top-down IK for each unique Cartesian candidate and keep collision-free branches
   const seedMid = midJoints;
   for (const pos of candidatePoses) {
     const key = `${pos[0].toFixed(2)},${pos[1].toFixed(2)},${pos[2].toFixed(2)}`;
@@ -328,6 +332,7 @@ function buildCandidateViaJoints(tools, startQ, goalQ, env, yaw) {
   return viaJoints;
 }
 
+// Step 6: Deterministic seeded 6D joint-space RRT-Connect fallback for cluttered obstacle layouts
 function rrtConnectPlan(tools, startQ, goalQ, options = {}) {
   const maxIters = options.maxIters ?? 500;
   const stepSize = options.stepSize ?? 0.35;
@@ -390,6 +395,7 @@ function rrtConnectPlan(tools, startQ, goalQ, options = {}) {
     return path;
   }
 
+  // Alternate growing treeA and treeB toward random/biased samples until both trees connect
   for (let iter = 0; iter < maxIters; iter++) {
     const qRand = new Array(6);
     if (iter % 7 === 0) {
@@ -425,6 +431,7 @@ function rrtConnectPlan(tools, startQ, goalQ, options = {}) {
   return null;
 }
 
+// Step 7: Greedy path shortcutting to skip redundant intermediate waypoints when direct segments are collision-free
 export function shortcutPath(tools, waypoints) {
   if (waypoints.length <= 2) return waypoints;
   const result = [waypoints[0]];
@@ -451,7 +458,7 @@ export function planJointPath(tools, startQ, goalQ, env, options = {}) {
     return { ok: true, waypoints: [startQ] };
   }
 
-  // 1. Direct segment check (fastest possible: 1 command, 0 intermediate stops)
+  // Stage 1: Direct segment check (fastest possible: 1 move command, 0 intermediate stops)
   if (isSegmentFree(tools, startQ, goalQ, 0)) {
     return { ok: true, waypoints: [startQ, goalQ] };
   }
@@ -459,7 +466,7 @@ export function planJointPath(tools, startQ, goalQ, env, options = {}) {
   const yaw = options.yaw ?? 0;
   const viaList = buildCandidateViaJoints(tools, startQ, goalQ, env, yaw);
 
-  // 2. Best 1-via path (2 commands)
+  // Stage 2: Best 1-via path (2 move commands) evaluated by exact trapezoidal duration cost
   let bestPath = null;
   let bestCost = Infinity;
 
@@ -485,7 +492,7 @@ export function planJointPath(tools, startQ, goalQ, env, options = {}) {
     return { ok: true, waypoints: bestPath };
   }
 
-  // 3. Best 2-via path (3 commands)
+  // Stage 3: Best 2-via path (3 move commands) using branch-and-bound cost pruning
   validFromStart.sort((a, b) => estimateMoveCost(startQ, a) - estimateMoveCost(startQ, b));
   validToGoal.sort((a, b) => estimateMoveCost(a, goalQ) - estimateMoveCost(b, goalQ));
 
@@ -511,7 +518,7 @@ export function planJointPath(tools, startQ, goalQ, env, options = {}) {
     return { ok: true, waypoints: bestPath };
   }
 
-  // 4. Deterministic RRT-Connect fallback
+  // Stage 4: Deterministic RRT-Connect fallback when 1-via and 2-via detours are blocked
   const rrtPath = rrtConnectPlan(tools, startQ, goalQ, { maxIters: 600, seed: 1337 });
   if (rrtPath) {
     return { ok: true, waypoints: rrtPath };

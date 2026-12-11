@@ -16,6 +16,7 @@ import concurrent.futures
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -32,11 +33,12 @@ GROUNDING_SYSTEM_PROMPT = (
     "You are a precision visual object localization module. Given an image and a plain-English "
     "object description, locate the single best matching object. Respond ONLY with valid JSON "
     "matching this exact schema:\n"
-    '{"present": true|false, "bbox_norm": [x, y, w, h], "center_norm": [cx, cy], '
-    '"color_hint": "<dominant color word or neutral>", "confidence": 0.0-1.0, "label": "<short noun>"}\n'
-    "Coordinates must be normalized [0.0, 1.0] where (x, y) is top-left of the tight bounding box. "
+    '{"present": true|false, "bbox_xyxy_norm": [x_min, y_min, x_max, y_max], '
+    '"color_hint": "<dominant color or neutral>", "confidence": 0.0-1.0, "label": "<short noun>"}\n'
+    "All coordinates in bbox_xyxy_norm MUST be normalized floats in [0.0, 1.0] where "
+    "(0,0) is top-left and (1,1) is bottom-right. "
     "If the described object is NOT visible in the image, set present=false, confidence=0.0, "
-    "bbox_norm=[0,0,0,0], center_norm=[0,0]."
+    "bbox_xyxy_norm=[0,0,0,0]."
 )
 
 
@@ -91,29 +93,45 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return json.loads(text)
 
 
-def _encode_frame_jpeg_b64(frame_bgr: np.ndarray, max_dim: int = 640, quality: int = 80) -> str:
+def _encode_frame_jpeg_b64(frame_bgr: np.ndarray, max_dim: int = 384, quality: int = 65) -> str:
     h, w = frame_bgr.shape[:2]
     scale = min(1.0, max_dim / max(h, w))
-    img = frame_bgr if scale >= 0.99 else cv2.resize(frame_bgr, (int(w * scale), int(h * scale)))
+    img = frame_bgr if scale >= 0.99 else cv2.resize(frame_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     if not ok:
         raise RuntimeError("Failed to JPEG-encode frame for VLM grounding.")
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
+def _to_unit_scale(vals: list[float]) -> list[float]:
+    if vals and max(vals) > 1.5:
+        vals = [v / 1000.0 for v in vals]
+    return [float(max(0.0, min(1.0, v))) for v in vals]
+
+
 def _parse_vlm_payload(data: dict[str, Any], source: str, frame_ts_ms: float, latency_ms: float) -> GroundingResult:
-    present = bool(data.get("present", False))
-    bbox = data.get("bbox_norm") or [0.0, 0.0, 0.0, 0.0]
-    bbox = [float(max(0.0, min(1.0, v))) for v in bbox[:4]]
-    while len(bbox) < 4:
-        bbox.append(0.0)
+    present = bool(data.get("present", True if ("box_2d" in data or "bbox_xyxy_norm" in data) else False))
+    bbox = [0.0, 0.0, 0.0, 0.0]
+
+    if isinstance(data.get("bbox_xyxy_norm"), (list, tuple)) and len(data["bbox_xyxy_norm"]) >= 4:
+        x1, y1, x2, y2 = _to_unit_scale([float(v) for v in data["bbox_xyxy_norm"][:4]])
+        bbox = [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]
+    elif isinstance(data.get("box_2d"), (list, tuple)) and len(data["box_2d"]) >= 4:
+        # Gemini native box_2d is [y_min, x_min, y_max, x_max]
+        y1, x1, y2, x2 = _to_unit_scale([float(v) for v in data["box_2d"][:4]])
+        bbox = [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]
+    elif isinstance(data.get("bbox_norm"), (list, tuple)) and len(data["bbox_norm"]) >= 4:
+        raw_b = _to_unit_scale([float(v) for v in data["bbox_norm"][:4]])
+        # If formatted as xyxy (> x2 > x1 and y2 > y1 when caller said xyxy), detect explicitly via key or assume xywh
+        bbox = raw_b
+
     if bbox[2] <= 0.005 or bbox[3] <= 0.005:
         present = False
     center = data.get("center_norm")
     if not center or len(center) < 2:
         center = [bbox[0] + 0.5 * bbox[2], bbox[1] + 0.5 * bbox[3]]
     else:
-        center = [float(max(0.0, min(1.0, center[0]))), float(max(0.0, min(1.0, center[1])))]
+        center = _to_unit_scale([float(center[0]), float(center[1])])
     return GroundingResult(
         present=present,
         bbox_norm=bbox,
@@ -161,6 +179,14 @@ class LiveApiGrounder:
             if "key=" not in url:
                 sep = "&" if "?" in url else "?"
                 url = f"{url}{sep}key={self.api_key}"
+            gen_cfg: dict[str, Any] = {
+                "temperature": 0.0,
+                "maxOutputTokens": 160,
+                "responseMimeType": "application/json",
+            }
+            if "2.5" in self.model and not getattr(self, "_disable_thinking_cfg", False):
+                # Disable slow default thinking tokens on Gemini 2.5 for sub-second grounding
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             body = {
                 "contents": [
                     {
@@ -170,7 +196,7 @@ class LiveApiGrounder:
                         ]
                     }
                 ],
-                "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+                "generationConfig": gen_cfg,
             }
             headers = {"Content-Type": "application/json"}
         else:
@@ -178,7 +204,7 @@ class LiveApiGrounder:
             body = {
                 "model": self.model,
                 "temperature": 0.0,
-                "max_tokens": 250,
+                "max_tokens": 180,
                 "messages": [
                     {"role": "system", "content": GROUNDING_SYSTEM_PROMPT},
                     {
@@ -201,8 +227,23 @@ class LiveApiGrounder:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if self.api_format == "gemini" and exc.code == 400 and "thinkingConfig" in body.get("generationConfig", {}):
+                self._disable_thinking_cfg = True
+                del body["generationConfig"]["thinkingConfig"]
+                retry_req = urllib.request.Request(
+                    url,
+                    data=json.dumps(body).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(retry_req, timeout=self.timeout_s) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+            else:
+                raise
 
         if self.api_format == "gemini":
             text = raw["candidates"][0]["content"]["parts"][0]["text"]
@@ -350,17 +391,35 @@ class AsyncVisionGrounder:
         min_request_interval_ms: Optional[float] = None,
     ) -> None:
         load_dotenv_file()
-        api_url = os.environ.get("VISION_API_URL", "").strip()
-        api_key = os.environ.get("VISION_API_KEY", "").strip()
-        model = os.environ.get("VISION_MODEL", "gpt-4o-mini").strip()
+        api_key = (
+            os.environ.get("VISION_API_KEY", "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("OPENAI_API_KEY", "").strip()
+        )
         api_fmt = os.environ.get("VISION_API_FORMAT", "auto").strip().lower()
+        is_gemini_hint = (
+            api_fmt == "gemini"
+            or bool(os.environ.get("GEMINI_API_KEY", "").strip())
+            or api_key.startswith("AIza")
+            or "gemini" in os.environ.get("VISION_MODEL", "").lower()
+            or "generativelanguage.googleapis.com" in os.environ.get("VISION_API_URL", "").lower()
+        )
+        default_url = (
+            "https://generativelanguage.googleapis.com/v1beta"
+            if is_gemini_hint
+            else "https://api.openai.com/v1/chat/completions"
+        )
+        default_model = "gemini-2.5-flash" if is_gemini_hint else "gpt-4o-mini"
+
+        api_url = (os.environ.get("VISION_API_URL", "").strip() or default_url)
+        model = (os.environ.get("VISION_MODEL", "").strip() or default_model)
 
         use_live = False
         if mode == "live":
-            if not api_key or not api_url:
-                raise RuntimeError("VISION_API_URL and VISION_API_KEY are required in live mode.")
+            if not api_key:
+                raise RuntimeError("VISION_API_KEY (or GEMINI_API_KEY) is required in live mode.")
             use_live = True
-        elif mode == "auto" and api_key and api_url:
+        elif mode == "auto" and api_key:
             use_live = True
 
         self.backend_name = f"live:{model}" if use_live else "mock-offline"
@@ -376,9 +435,10 @@ class AsyncVisionGrounder:
         self._min_interval_ms = (
             float(min_request_interval_ms)
             if min_request_interval_ms is not None
-            else (650.0 if use_live else 0.0)
+            else (1200.0 if use_live else 0.0)
         )
         self._latest_error: Optional[str] = None
+        self._last_printed_error: Optional[str] = None
 
     def is_busy(self) -> bool:
         with self._lock:
@@ -399,7 +459,14 @@ class AsyncVisionGrounder:
     def _run_job(self, frame_bgr: np.ndarray, description: str, frame_ts_ms: float) -> GroundingResult:
         try:
             return self._backend.ground_sync(frame_bgr, description, frame_ts_ms)
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        except Exception as exc:
+            err_msg = str(exc)
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    detail = exc.read().decode("utf-8", errors="ignore")[:300]
+                    err_msg = f"HTTP {exc.code}: {detail}"
+                except Exception:
+                    pass
             return GroundingResult(
                 present=False,
                 bbox_norm=[0.0, 0.0, 0.0, 0.0],
@@ -407,7 +474,7 @@ class AsyncVisionGrounder:
                 confidence=0.0,
                 source=self.backend_name,
                 frame_timestamp_ms=frame_ts_ms,
-                raw_error=str(exc),
+                raw_error=err_msg,
             )
 
     def poll_result(self) -> Optional[GroundingResult]:
@@ -419,6 +486,9 @@ class AsyncVisionGrounder:
         res = fut.result()
         if res.raw_error:
             self._latest_error = res.raw_error
+            if res.raw_error != self._last_printed_error:
+                self._last_printed_error = res.raw_error
+                print(f"[VLM Grounder Error] {res.raw_error}", file=sys.stderr)
         return res
 
     def ground_blocking_once(self, frame_bgr: np.ndarray, description: str, frame_ts_ms: float) -> GroundingResult:

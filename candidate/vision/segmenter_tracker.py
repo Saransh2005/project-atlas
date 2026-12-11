@@ -75,7 +75,7 @@ def clean_binary_mask(
         area_score = 1.0
         if expected_area is not None and expected_area > 0:
             ratio = area / expected_area
-            if ratio < 0.15 or ratio > 4.5:
+            if ratio < 0.15 or ratio > 2.4:
                 continue
             area_score = math.exp(-abs(math.log(max(ratio, 1e-4))))
 
@@ -162,13 +162,17 @@ def extract_mask_geometry(
 
 class AppearanceModel:
     """
-    Fast foreground-vs-background HSV+Lab likelihood segmenter initialized from a
+    Fast multi-modal foreground-vs-background HSV+Lab likelihood segmenter initialized from a
     VLM bounding box and updated smoothly during confident tracking.
     """
 
     def __init__(self) -> None:
         self.fg_hist_hs: Optional[np.ndarray] = None
         self.bg_hist_hs: Optional[np.ndarray] = None
+        self.fg_hist_ab: Optional[np.ndarray] = None
+        self.bg_hist_ab: Optional[np.ndarray] = None
+        self.fg_hist_l: Optional[np.ndarray] = None
+        self.bg_hist_l: Optional[np.ndarray] = None
         self.fg_lab_mean: Optional[np.ndarray] = None
         self.bg_lab_mean: Optional[np.ndarray] = None
         self.fg_lab_std: Optional[np.ndarray] = None
@@ -184,52 +188,66 @@ class AppearanceModel:
         if x1 - x0 < 6 or y1 - y0 < 6:
             return
 
-        # Core foreground region (eroded inner 65% of bbox) vs background ring outside bbox
-        pad_x = max(8, int(bw * 0.45))
-        pad_y = max(8, int(bh * 0.45))
-        rx0, ry0 = max(0, x0 - pad_x), max(0, y0 - pad_y)
-        rx1, ry1 = min(w, x1 + pad_x), min(h, y1 + pad_y)
-
-        roi_bgr = frame_bgr[ry0:ry1, rx0:rx1]
-        roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-        roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
-
-        rh, rw = roi_bgr.shape[:2]
-        fg_mask = np.zeros((rh, rw), dtype=np.uint8)
-        ix0 = max(0, x0 - rx0 + int(0.15 * bw))
-        iy0 = max(0, y0 - ry0 + int(0.15 * bh))
-        ix1 = min(rw, x1 - rx0 - int(0.15 * bw))
-        iy1 = min(rh, y1 - ry0 - int(0.15 * bh))
-        if ix1 <= ix0 or iy1 <= iy0:
-            ix0, iy0, ix1, iy1 = x0 - rx0, y0 - ry0, x1 - rx0, y1 - ry0
-        fg_mask[iy0:iy1, ix0:ix1] = 255
-
-        bg_mask = np.full((rh, rw), 255, dtype=np.uint8)
-        bg_mask[max(0, y0 - ry0):min(rh, y1 - ry0), max(0, x0 - rx0):min(rw, x1 - rx0)] = 0
-
+        # Core foreground: centered ellipse (avoids background wall corners inside rectangular VLM boxes)
+        # Background: all pixels in the frame outside the VLM bbox (plus outer ring)
+        fg_mask = np.zeros((h, w), dtype=np.uint8)
+        ecx = int(round(0.5 * (x0 + x1)))
+        ecy = int(round(0.5 * (y0 + y1)))
+        erx = max(3, int(round(0.36 * (x1 - x0))))
+        ery = max(3, int(round(0.40 * (y1 - y0))))
+        cv2.ellipse(fg_mask, (ecx, ecy), (erx, ery), 0, 0, 360, 255, -1)
         if np.count_nonzero(fg_mask) < 10:
-            return
+            fg_mask[y0:y1, x0:x1] = 255
 
-        fg_hs = cv2.calcHist([roi_hsv], [0, 1], fg_mask, [24, 16], [0, 180, 0, 256])
+        bg_mask = np.full((h, w), 255, dtype=np.uint8)
+        bg_mask[y0:y1, x0:x1] = 0
+        if np.count_nonzero(bg_mask) < int(0.05 * h * w):
+            # When the VLM box spans almost the entire frame, use outer frame perimeter as background prior
+            m_x = max(8, int(0.08 * w))
+            m_y = max(8, int(0.08 * h))
+            bg_mask[:] = 255
+            bg_mask[m_y:h - m_y, m_x:w - m_x] = 0
+
+        frame_hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        frame_lab_u8 = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2Lab)
+        frame_lab = frame_lab_u8.astype(np.float32)
+
+        fg_hs = cv2.calcHist([frame_hsv], [0, 1], fg_mask, [24, 16], [0, 180, 0, 256])
         fg_hs = (fg_hs + 0.5) / (float(np.sum(fg_hs)) + 0.5 * 24 * 16)
 
-        if np.count_nonzero(bg_mask) >= 16:
-            bg_hs = cv2.calcHist([roi_hsv], [0, 1], bg_mask, [24, 16], [0, 180, 0, 256])
+        fg_ab = cv2.calcHist([frame_lab_u8], [1, 2], fg_mask, [16, 16], [0, 256, 0, 256])
+        fg_ab = (fg_ab + 0.5) / (float(np.sum(fg_ab)) + 0.5 * 16 * 16)
+
+        fg_l = cv2.calcHist([frame_lab_u8], [0], fg_mask, [16], [0, 256]).ravel()
+        fg_l = (fg_l + 0.5) / (float(np.sum(fg_l)) + 0.5 * 16)
+
+        if np.count_nonzero(bg_mask) >= 32:
+            bg_hs = cv2.calcHist([frame_hsv], [0, 1], bg_mask, [24, 16], [0, 180, 0, 256])
             bg_hs = (bg_hs + 0.5) / (float(np.sum(bg_hs)) + 0.5 * 24 * 16)
-            bg_lab = roi_lab[bg_mask > 0]
-            self.bg_lab_mean = np.median(bg_lab, axis=0)
+            bg_ab = cv2.calcHist([frame_lab_u8], [1, 2], bg_mask, [16, 16], [0, 256, 0, 256])
+            bg_ab = (bg_ab + 0.5) / (float(np.sum(bg_ab)) + 0.5 * 16 * 16)
+            bg_l = cv2.calcHist([frame_lab_u8], [0], bg_mask, [16], [0, 256]).ravel()
+            bg_l = (bg_l + 0.5) / (float(np.sum(bg_l)) + 0.5 * 16)
+            bg_lab = frame_lab[bg_mask > 0]
+            self.bg_lab_mean = np.median(bg_lab[::max(1, len(bg_lab) // 2000)], axis=0)
         else:
             bg_hs = np.full_like(fg_hs, 1.0 / (24 * 16))
+            bg_ab = np.full_like(fg_ab, 1.0 / (16 * 16))
+            bg_l = np.full_like(fg_l, 1.0 / 16.0)
             self.bg_lab_mean = None
 
-        fg_hsv_vals = roi_hsv[fg_mask > 0]
+        fg_hsv_vals = frame_hsv[fg_mask > 0]
         self.is_chromatic = float(np.median(fg_hsv_vals[:, 1])) > 42.0
 
-        fg_lab = roi_lab[fg_mask > 0]
+        fg_lab = frame_lab[fg_mask > 0]
         self.fg_lab_mean = np.median(fg_lab, axis=0)
-        self.fg_lab_std = np.maximum(np.std(fg_lab, axis=0), np.array([14.0, 10.0, 10.0], dtype=np.float32))
+        self.fg_lab_std = np.maximum(np.std(fg_lab, axis=0), np.array([18.0, 12.0, 12.0], dtype=np.float32))
         self.fg_hist_hs = fg_hs
         self.bg_hist_hs = bg_hs
+        self.fg_hist_ab = fg_ab
+        self.bg_hist_ab = bg_ab
+        self.fg_hist_l = fg_l
+        self.bg_hist_l = bg_l
 
     def segment_roi(
         self,
@@ -242,12 +260,12 @@ class AppearanceModel:
         Returns (full_frame_raw_mask_uint8, appearance_score).
         """
         h, w = frame_bgr.shape[:2]
-        if self.fg_lab_mean is None or self.fg_hist_hs is None:
+        if self.fg_lab_mean is None or self.fg_hist_hs is None or self.fg_hist_ab is None or self.fg_hist_l is None:
             return np.zeros((h, w), dtype=np.uint8), 0.0
 
         bw, bh = max(24.0, pred_size[0]), max(24.0, pred_size[1])
-        half_w = max(48, int(bw * 1.45))
-        half_h = max(48, int(bh * 1.45))
+        half_w = min(int(w * 0.5), max(40, int(bw * 0.85)))
+        half_h = min(int(h * 0.5), max(40, int(bh * 0.85)))
         cx, cy = int(round(pred_center[0])), int(round(pred_center[1]))
 
         rx0 = max(0, cx - half_w)
@@ -258,19 +276,19 @@ class AppearanceModel:
             return np.zeros((h, w), dtype=np.uint8), 0.0
 
         roi_bgr = frame_bgr[ry0:ry1, rx0:rx1]
-        roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
+        roi_lab_u8 = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2Lab)
+        roi_lab = roi_lab_u8.astype(np.float32)
 
-        # Lab Mahalanobis-like foreground similarity
-        diff_fg = (roi_lab - self.fg_lab_mean) / self.fg_lab_std
-        dist_fg = np.sqrt(np.sum(diff_fg * diff_fg, axis=2))
-        prob_lab = np.exp(-0.5 * (dist_fg * dist_fg) / 3.2)
+        l_bin = np.clip(roi_lab_u8[:, :, 0].astype(np.int32) >> 4, 0, 15)
+        a_bin = np.clip(roi_lab_u8[:, :, 1].astype(np.int32) >> 4, 0, 15)
+        b_bin = np.clip(roi_lab_u8[:, :, 2].astype(np.int32) >> 4, 0, 15)
+        p_fg_ab = self.fg_hist_ab[a_bin, b_bin]
+        p_bg_ab = self.bg_hist_ab[a_bin, b_bin]
+        llr_ab = p_fg_ab / (p_fg_ab + p_bg_ab + 1e-9)
 
-        # Contrast boost against local background prototype if available
-        if self.bg_lab_mean is not None:
-            dist_bg = np.linalg.norm(roi_lab - self.bg_lab_mean, axis=2)
-            bg_suppression = np.clip((dist_bg - 10.0) / 25.0, 0.0, 1.0)
-        else:
-            bg_suppression = np.ones_like(prob_lab)
+        p_fg_l = self.fg_hist_l[l_bin]
+        p_bg_l = self.bg_hist_l[l_bin]
+        llr_l = p_fg_l / (p_fg_l + p_bg_l + 1e-9)
 
         if self.is_chromatic:
             roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
@@ -278,23 +296,24 @@ class AppearanceModel:
             s_bin = np.clip((roi_hsv[:, :, 1].astype(np.int32) * 16) // 256, 0, 15)
             p_fg = self.fg_hist_hs[h_bin, s_bin]
             p_bg = self.bg_hist_hs[h_bin, s_bin]
-            llr = p_fg / (p_fg + p_bg + 1e-9)
-            prob = 0.55 * llr + 0.45 * (prob_lab * bg_suppression)
-            thresh = 0.46
+            llr_hs = p_fg / (p_fg + p_bg + 1e-9)
+            prob = 0.50 * llr_hs + 0.35 * llr_ab + 0.15 * llr_l
+            thresh = 0.48
         else:
-            prob = prob_lab * (0.4 + 0.6 * bg_suppression)
-            thresh = 0.42
+            # Multi-modal Lab+L likelihood works robustly for people / mixed-tone objects
+            prob = 0.65 * llr_ab + 0.35 * llr_l
+            thresh = 0.50
 
         # Soft spatial prior centered at predicted location (prevents distant false positives)
         rh, rw = roi_bgr.shape[:2]
         local_cx = pred_center[0] - rx0
         local_cy = pred_center[1] - ry0
         yy, xx = np.ogrid[:rh, :rw]
-        sx = max(18.0, 0.85 * bw)
-        sy = max(18.0, 0.85 * bh)
+        sx = max(18.0, 0.58 * bw)
+        sy = max(18.0, 0.62 * bh)
         spatial = np.exp(-0.5 * (((xx - local_cx) / sx) ** 2 + ((yy - local_cy) / sy) ** 2))
 
-        score_map = prob * (0.35 + 0.65 * spatial)
+        score_map = prob * (0.25 + 0.75 * spatial)
         roi_mask = (score_map >= thresh).astype(np.uint8) * 255
 
         full_mask = np.zeros((h, w), dtype=np.uint8)
@@ -317,7 +336,7 @@ class VisionPipeline:
         self,
         grounder: Optional[AsyncVisionGrounder] = None,
         keyframe_interval_frames: int = 45,
-        lost_grace_frames: int = 2,
+        lost_grace_frames: int = 5,
         work_width: int = 640,
     ) -> None:
         self.grounder = grounder or AsyncVisionGrounder(mode="auto")
@@ -353,13 +372,20 @@ class VisionPipeline:
         self.last_vlm_result = g
         self.last_vlm_sync_perf_ms = time.perf_counter() * 1000.0
         if not g.present:
-            self.miss_streak += 1
-            if self.miss_streak > self.lost_grace_frames:
+            # Ignore transient network errors during grace window; otherwise trust semantic VLM absence immediately
+            if g.raw_error:
+                self.miss_streak += 1
+                if self.miss_streak > self.lost_grace_frames:
+                    self.status = "LOST"
+                    self.pred_center = None
+                    self.expected_area = None
+            else:
                 self.status = "LOST"
                 self.pred_center = None
+                self.pred_size = None
                 self.expected_area = None
-            else:
-                self.status = "REACQUIRING"
+                self.miss_streak = self.lost_grace_frames + 1
+                self.appearance = AppearanceModel()
             return
 
         h, w = ref_frame.shape[:2]
@@ -498,6 +524,7 @@ class VisionPipeline:
             else [0.0, 0.0],
             "fps_instant": fps_instant,
             "vlm_sync_age_ms": vlm_age_ms,
+            "backend": self.grounder.backend_name,
         }
         self.frame_idx += 1
         return record, full_mask
@@ -550,10 +577,12 @@ def render_overlay(
 
     status = record["status"]
     badge_color = (40, 190, 60) if status == "TRACKING" else ((0, 180, 255) if status == "REACQUIRING" else (40, 50, 230))
-    cv2.rectangle(vis, (10, 10), (360, 92), (20, 20, 24), -1)
-    cv2.rectangle(vis, (10, 10), (360, 92), badge_color, 2)
+    cv2.rectangle(vis, (10, 10), (390, 108), (20, 20, 24), -1)
+    cv2.rectangle(vis, (10, 10), (390, 108), badge_color, 2)
     cv2.putText(vis, f"STATUS: {status} | FPS: {record['fps_instant']:.1f}", (20, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.56, badge_color, 2)
-    cv2.putText(vis, f"PROMPT: {prompt[:34]}", (20, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 235, 235), 1)
+    cv2.putText(vis, f"PROMPT: {prompt[:34]}", (20, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 235, 235), 1)
     ang_str = f"{record['orientation_deg']:.1f}deg" if record["orientation_deg"] is not None else "N/A"
-    cv2.putText(vis, f"AREA: {record['area_px']}px ({record['area_pct']:.2f}%) | ANG: {ang_str}", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (200, 210, 220), 1)
+    cv2.putText(vis, f"AREA: {record['area_px']}px ({record['area_pct']:.2f}%) | ANG: {ang_str}", (20, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (200, 210, 220), 1)
+    backend = record.get("backend", "auto")
+    cv2.putText(vis, f"GROUNDER: {backend}", (20, 98), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 210, 255), 1)
     return vis

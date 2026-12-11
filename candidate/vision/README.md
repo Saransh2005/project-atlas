@@ -45,17 +45,28 @@ export VISION_API_KEY="AIza..."
 export VISION_MODEL="gemini-2.5-flash"
 ```
 
-Run on a video file or live stream:
+Run in **1 command** on your live webcam (defaults to `"person"`, loads `.env` or prompts for Gemini/OpenAI key):
 
 ```bash
+python3 candidate/vision/live_camera.py
+# Or with a custom prompt:
+python3 candidate/vision/live_camera.py "the silver wrench"
+```
+
+Or run `runner.py` directly on a video file or live stream:
+
+```bash
+# Default live webcam (source=0, prompt="person", preview enabled)
+python3 candidate/vision/runner.py
+
 # Complete video file
-python candidate/vision/runner.py --prompt "the red coffee mug near the left edge" --video path/to/video.mp4
+python3 candidate/vision/runner.py --prompt "the red coffee mug near the left edge" --video path/to/video.mp4
 
 # Live webcam (index 0) with live window preview
-python candidate/vision/runner.py --prompt "the silver wrench" --live 0 --preview
+python3 candidate/vision/runner.py --prompt "the silver wrench" --live 0 --preview
 
 # Live sequential frame directory or HTTP MJPEG stream
-python candidate/vision/runner.py --prompt "the person holding a backpack" --live path/to/frames_dir
+python3 candidate/vision/runner.py --prompt "the person holding a backpack" --live path/to/frames_dir
 ```
 
 Outputs are saved to `candidate/vision/out/tracks.jsonl` and `candidate/vision/out/annotated.mp4`.

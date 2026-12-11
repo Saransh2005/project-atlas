@@ -13,6 +13,7 @@ import {
   shortcutPath,
 } from '../strategies/planner.js';
 
+// Step helper: sequentially execute every waypoint after index 0 (current posture)
 function executeJointPath(tools, waypoints, speedScale) {
   for (let i = 1; i < waypoints.length; i++) {
     const res = tools.moveJoints(waypoints[i], { speedScale });
@@ -21,6 +22,7 @@ function executeJointPath(tools, waypoints, speedScale) {
   return { ok: true, code: 'OK' };
 }
 
+// Step helper: convert joint-space waypoints to 3D TCP points via FK for dashboard preview
 function publishPathPreview(tools, waypointLists) {
   const pts = [];
   for (const list of waypointLists) {
@@ -35,15 +37,18 @@ function publishPathPreview(tools, waypointLists) {
 }
 
 export async function runMission(tools, context = {}) {
+  // Step 1: Scan workcell state dynamically and use max legal speedScale (1.0 per robot-model)
   const env = tools.scanEnvironment().data;
   const dest = env.destination;
   const targetId = dest.targetObjectId;
   const speedScale = 1.0;
 
+  // Step 2: Ensure gripper jaws start open before approaching the target module
   if (tools.inspectGripper().data.state !== 'open') {
     tools.openGripper();
   }
 
+  // Step 3: Read target module pose (may include bounded sensor noise while unheld) and start joints
   const objRes = tools.getObjectPose(targetId);
   if (!objRes.ok) {
     return { ok: false, error: objRes, missionStatus: tools.getMissionStatus().data };
@@ -51,7 +56,7 @@ export async function runMission(tools, context = {}) {
   const obj = objRes.data;
   const startQ = tools.getJointPositions().data;
 
-  // Plan direct path to best collision-free pick IK first (eliminates unnecessary pre-pick stops)
+  // Step 4a: Try a direct collision-free pick path first (skips extra pre-pick stops & 0.15s overhead)
   const pickDirect = selectBestTargetIK(tools, obj.position, [obj.yaw], startQ);
   let pickPlan = null;
 
@@ -62,7 +67,7 @@ export async function runMission(tools, context = {}) {
     }
   }
 
-  // Fallback to explicit vertical pre-pick approach if direct planning needs staging
+  // Step 4b: Fall back to vertical pre-pick staging + greedy shortcutting if direct transit collides
   if (!pickPlan) {
     for (const dz of [0.12, 0.16, 0.08]) {
       const approachPos = [obj.position[0], obj.position[1], obj.position[2] + dz];
@@ -87,13 +92,14 @@ export async function runMission(tools, context = {}) {
     };
   }
 
+  // Step 5: Publish planned pick trajectory preview and move to the grasp pose
   publishPathPreview(tools, [pickPlan.waypoints]);
   let moveRes = executeJointPath(tools, pickPlan.waypoints, speedScale);
   if (!moveRes.ok) {
     return { ok: false, error: moveRes, missionStatus: tools.getMissionStatus().data };
   }
 
-  // Grasp with deterministic slip-fault recovery
+  // Step 6: Close gripper and verify grasp; recover cleanly from GRIPPER_SLIP_FAULT or range errors
   const maxGraspAttempts = 5;
   let grasped = false;
   for (let attempt = 1; attempt <= maxGraspAttempts; attempt++) {
@@ -104,8 +110,10 @@ export async function runMission(tools, context = {}) {
       break;
     }
 
+    // Open jaws before retrying so the next grasp attempt starts cleanly
     tools.openGripper();
 
+    // If out of grasp envelope, re-sample pose and re-align TCP before retrying
     if (closeRes.code === 'OBJECT_NOT_IN_RANGE') {
       const fresh = tools.getObjectPose(targetId);
       if (fresh.ok) {
@@ -128,7 +136,7 @@ export async function runMission(tools, context = {}) {
     };
   }
 
-  // Use noise-free held pose to cancel out any pick-time grasp offset
+  // Step 7: Once held, getObjectPose() is noise-free; compute TCP-to-module graspOffset to cancel pick error
   const heldObj = tools.getObjectPose(targetId).data;
   const currentTcp = tools.getEndEffectorPose().data.position;
   const curQ = tools.getJointPositions().data;
@@ -138,7 +146,7 @@ export async function runMission(tools, context = {}) {
     heldObj.position[2] - currentTcp[2],
   ];
 
-  // Candidate placement yaws: exact target yaw when constrained; otherwise allow wrist-saving yaw
+  // Step 8: Build candidate placement yaws (exact yaw if constrained; wrist-saving yaws if unconstrained)
   const yawCandidates = [];
   if (dest.yawTolerance != null) {
     yawCandidates.push(obj.yaw + ((dest.yaw || 0) - heldObj.yaw));
@@ -148,10 +156,12 @@ export async function runMission(tools, context = {}) {
     yawCandidates.push(obj.yaw + j1Delta, obj.yaw, 0);
   }
 
+  // Step 9: Evaluate each candidate yaw, compensate graspOffset, and pick the lowest-cost collision-free plan
   let bestPlacePlan = null;
   let bestPlaceCost = Infinity;
 
   for (const placeYaw of yawCandidates) {
+    // Rotate the XY grasp offset by deltaYaw so the module center lands exactly on dest.position
     const deltaYaw = placeYaw - obj.yaw;
     const cY = Math.cos(deltaYaw);
     const sY = Math.sin(deltaYaw);
@@ -166,6 +176,7 @@ export async function runMission(tools, context = {}) {
       dest.position[2] - rotatedOffset[2],
     ];
 
+    // Step 9a: Try direct collision-free transit to placement pose first
     const placeDirect = selectBestTargetIK(tools, placeTcpPos, [placeYaw], curQ);
     if (placeDirect.ok) {
       const directPlan = planJointPath(tools, curQ, placeDirect.joints, env, { yaw: placeYaw });
@@ -178,6 +189,7 @@ export async function runMission(tools, context = {}) {
       }
     }
 
+    // Step 9b: Fall back to vertical pre-place approach + shortcutting if direct transit collides
     if (!bestPlacePlan) {
       for (const dz of [0.12, 0.16, 0.08]) {
         const prePlacePos = [placeTcpPos[0], placeTcpPos[1], placeTcpPos[2] + dz];
@@ -205,6 +217,7 @@ export async function runMission(tools, context = {}) {
     };
   }
 
+  // Step 10: Execute the lowest-cost placement trajectory and release the module on Station B
   publishPathPreview(tools, [bestPlacePlan.waypoints]);
   moveRes = executeJointPath(tools, bestPlacePlan.waypoints, speedScale);
   if (!moveRes.ok) {

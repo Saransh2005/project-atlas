@@ -5,6 +5,7 @@
  * browser 3D dashboard (fetching `handover.json` / `handover.md` without Node `fs` imports).
  */
 
+// Step 1: Detect Node.js vs browser and lazily import Node fs/path/url so browser builds stay clean
 const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
 
 let nodeHelpersPromise = null;
@@ -28,6 +29,7 @@ async function getNodeHelpers() {
 
 const BROWSER_STORAGE_KEY = 'atlas_black_box_custom_entries';
 
+// Step 2: Expose Black Box status metadata and default store schema
 export const BLACK_BOX_STATUS = {
   implemented: true,
   storagePath: 'candidate/black-box/handover.json',
@@ -48,13 +50,16 @@ function emptyStore() {
   };
 }
 
+// Step 3: Persistent storage readers/writers (disk handover.json in Node; fetch + localStorage in browser)
 async function readStore() {
   if (isNode) {
+    // 3a. Node runtime reads directly from candidate/black-box/handover.json
     const h = await getNodeHelpers();
     if (!h.fs.existsSync(h.jsonPath)) return emptyStore();
     return JSON.parse(h.fs.readFileSync(h.jsonPath, 'utf8'));
   }
 
+  // 3b. Browser runtime fetches static handover.json and overlays localStorage custom entries
   let data = emptyStore();
   try {
     const res = await fetch(new URL('./handover.json', import.meta.url).href);
@@ -93,6 +98,7 @@ async function writeStore(data) {
  * @param {object} entry
  */
 export async function saveEntry(entry) {
+  // Step 4: Validate, stamp with id/timestamp, append, and persist custom entry to disk/storage
   if (!entry || typeof entry !== 'object') {
     return { ok: false, implemented: true, message: 'saveEntry requires an object.' };
   }
@@ -114,6 +120,7 @@ export async function saveEntry(entry) {
  * List all stored engineering context entries (verified facts, debunked claims, and custom entries).
  */
 export async function listEntries() {
+  // Step 5a: Merge verified facts, debunked claims, and custom entries with category tags
   const store = await readStore();
   const entries = [
     ...(store.verifiedFacts || []).map((f) => ({ category: 'verified_fact', ...f })),
@@ -133,6 +140,7 @@ export async function listEntries() {
  * @param {{ keyword?: string, status?: string, category?: string }} [query]
  */
 export async function queryEntries(query = {}) {
+  // Step 5b: Filter combined entries by optional status, category, and case-insensitive keyword
   const { entries } = await listEntries();
   const kw = typeof query.keyword === 'string' ? query.keyword.toLowerCase().trim() : '';
   const status = typeof query.status === 'string' ? query.status.toLowerCase().trim() : '';
@@ -157,6 +165,7 @@ export async function queryEntries(query = {}) {
  * Generate a concise shift-handover summary for a fresh engineering / AI agent session.
  */
 export async function exportHandover() {
+  // Step 6: Load handover.json and handover.md briefing into a single payload for fresh AI/engineer sessions
   const store = await readStore();
   let markdown = '';
   if (isNode) {
