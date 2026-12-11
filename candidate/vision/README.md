@@ -1,15 +1,75 @@
-# Level 3 Workspace — Live Prompt-Driven Object Segmentation & Localization
+# Level 3 — Live Prompt-Driven Object Segmentation & Localization
 
-This directory is reserved for **Level 3 (Independent Computer Vision Task)** — open [`assessment/level-03/TASK.md`](../../assessment/level-03/TASK.md) for the full problem statement, constraints, and expected outputs.
+Independent high-FPS Computer Vision pipeline inside `candidate/vision/` that pairs **asynchronous plain-English VLM/LLM grounding** with a **fast CPU local segmentation & morphological mask tracker**.
 
-Level 3 is **independent of the ATLAS-6R simulator** and has **no automated `npm run validate` check** — it is evaluated live with an unseen video or frame stream, a plain-English object description, and an evaluator-supplied VLM/LLM API key.
+---
 
-## Suggested Layout
-- `grounder.*` — Pluggable async plain-English VLM/LLM grounding adapter (configured via `VISION_API_URL`, `VISION_API_KEY`, `VISION_MODEL`) + offline/mock test mode
-- `segmenter_tracker.*` — Fast local segmentation, mask propagation, morphological cleaning, and spatial geometry extractor
-- `runner.*` — CLI supporting `--prompt "<description>"` with both `--video <file>` and `--live <camera|frame_dir|stream>`
-- `test_and_benchmark.*` — Synthetic mask-geometry unit test + sample clip run + CPU FPS benchmark
-- `.env.example` — Template of environment variables for evaluator live API drop-in (never commit real API keys)
-- `out/` — Sample `tracks.jsonl` and `annotated.mp4` verification artifacts
+## Architecture
 
-Update this `README.md` with exact install and run commands so the evaluator can test your pipeline in under 2 minutes.
+1. **[`grounder.py`](./grounder.py)** — `AsyncVisionGrounder` runs VLM/LLM grounding in a background worker thread so the frame loop never blocks:
+   - Reads `VISION_API_URL`, `VISION_API_KEY`, `VISION_MODEL` (and optional `VISION_API_FORMAT=auto|openai|gemini`) from environment variables or `candidate/vision/.env`.
+   - Supports **OpenAI-compatible Chat Completions Vision** and **Google Gemini REST `generateContent`** with zero extra HTTP packages (uses Python stdlib `urllib`).
+   - Includes `MockVisionGrounder` (offline cue + JSON override mode) when no API key is set.
+2. **[`segmenter_tracker.py`](./segmenter_tracker.py)** — `VisionPipeline.process_frame(frame, timestamp_ms, description)` runs on CPU at high FPS:
+   - Fits a foreground-vs-background HSV + CIE Lab appearance model from the grounded region.
+   - Segments a motion-predicted ROI per frame, applies morphological open/close denoising and connected-component filtering (`clean_binary_mask`), and rejects teleport/noise spikes.
+   - Extracts centroid (px & normalized), tight AABB, oriented bounding box (`cv2.minAreaRect`), principal-axis orientation angle (via image moments), area, and velocity directly from the binary mask (`extract_mask_geometry`).
+   - Reports `TRACKING`, `REACQUIRING`, or `LOST` (`area_px = 0` with empty mask when absent).
+3. **[`runner.py`](./runner.py)** — Unified CLI supporting both complete video files (`--video`) and live streams (`--live` webcam index, frame directory, or HTTP stream URL), emitting `tracks.jsonl` and `annotated.mp4`.
+
+---
+
+## Setup (< 1 Minute)
+
+Requires Python 3.10+ with `opencv-python` and `numpy`:
+
+```bash
+pip install -r candidate/vision/requirements.txt
+```
+
+---
+
+## Plugging in a Live API Key (Zero Code Edits)
+
+Copy `.env.example` to `.env` (never commit real keys) or export environment variables:
+
+```bash
+# OpenAI-compatible example
+export VISION_API_URL="https://api.openai.com/v1/chat/completions"
+export VISION_API_KEY="sk-..."
+export VISION_MODEL="gpt-4o-mini"
+
+# Or Google Gemini REST example
+export VISION_API_URL="https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+export VISION_API_KEY="AIza..."
+export VISION_MODEL="gemini-2.5-flash"
+```
+
+Run on a video file or live stream:
+
+```bash
+# Complete video file
+python candidate/vision/runner.py --prompt "the red coffee mug near the left edge" --video path/to/video.mp4
+
+# Live webcam (index 0) with live window preview
+python candidate/vision/runner.py --prompt "the silver wrench" --live 0 --preview
+
+# Live sequential frame directory or HTTP MJPEG stream
+python candidate/vision/runner.py --prompt "the person holding a backpack" --live path/to/frames_dir
+```
+
+Outputs are saved to `candidate/vision/out/tracks.jsonl` and `candidate/vision/out/annotated.mp4`.
+
+---
+
+## Offline Verification & CPU FPS Benchmark
+
+```bash
+python candidate/vision/test_and_benchmark.py
+```
+
+This verifies:
+- Synthetic rotated-shape mask geometry (centroid, area, principal-axis angle),
+- Non-blocking behavior under simulated 140 ms VLM latency,
+- Full `TRACKING → LOST → REACQUIRING → TRACKING` transitions on both `--video` and `--live` frame directory modes,
+- Sustained CPU sampling rate ($\ge 15\text{ FPS}$ at $640\times 480$).

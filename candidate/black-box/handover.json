@@ -1,0 +1,138 @@
+{
+  "schemaVersion": "1.0.0",
+  "workcell": "ATLAS-6R Cell 04",
+  "updatedAt": "2026-12-11T05:42:00Z",
+  "verifiedFacts": [
+    {
+      "id": "VF-01",
+      "claim": "ATLAS-6R tool offset dTool is 0.14 m from wrist center to TCP, and Energy Module EM-01 height is 0.08 m (center sits 0.04 m above platform surface).",
+      "status": "VERIFIED",
+      "citations": [
+        "01_shift_alpha_log.md",
+        "packages/robot-model/index.js#dimensions",
+        "scenarios/public/baseline.json"
+      ]
+    },
+    {
+      "id": "VF-02",
+      "claim": "Swept collision checking includes all arm links, gripper body, and the carried object OBB; carried object adds 0.04 m below TCP plus safety margin.",
+      "status": "VERIFIED",
+      "citations": [
+        "01_shift_alpha_log.md",
+        "packages/collision-engine/index.js",
+        "packages/simulation-engine/index.js#buildCarriedObjectOBB"
+      ]
+    },
+    {
+      "id": "VF-03",
+      "claim": "Maximum legal speedScale is 1.0 (allowed range [0.05, 1.0], default 0.7). Every move command incurs 0.15 s fixed dispatch/settle overhead.",
+      "status": "VERIFIED",
+      "citations": [
+        "packages/robot-model/index.js#timing",
+        "02_experiment_speed_cap.json"
+      ]
+    },
+    {
+      "id": "VF-04",
+      "claim": "Passing { seedJoints: prevJoints } to solveIK sorts valid branches by joint-space distance and prevents ~180 deg J4/J6 wrist flip jumps near y=0 or negative-x arcs.",
+      "status": "VERIFIED",
+      "citations": [
+        "03_experiment_ik_flip.md (REC-03)",
+        "packages/kinematics/index.js#solveIK",
+        "packages/robot-tools/index.js#solveIK"
+      ]
+    },
+    {
+      "id": "VF-05",
+      "claim": "Grasp envelope requires top-down alignment >= 0.94, dXY <= 0.032 m (32 mm), and dZ <= 0.028 m (28 mm). Release higher than 0.045 m (45 mm) above platform/table triggers UNSAFE_DROP_HEIGHT.",
+      "status": "VERIFIED",
+      "citations": [
+        "packages/robot-model/index.js#gripper",
+        "packages/simulation-engine/index.js#closeGripper",
+        "packages/simulation-engine/index.js#openGripper",
+        "01_shift_alpha_log.md",
+        "04_maintenance_change_order.txt (MC-412)"
+      ]
+    },
+    {
+      "id": "VF-06",
+      "claim": "Central partition was upgraded to 0.42 m tall, Station B shifted +40 mm in +Y (to y=0.38 m in soak_test_fault), bounded sensor noise (<= 10 mm XY in soak_test_fault) is active on unheld scans, and first-attempt GRIPPER_SLIP_FAULT occurs on Station A.",
+      "status": "VERIFIED",
+      "citations": [
+        "04_maintenance_change_order.txt (MC-412)",
+        "06_raw_fault_trace.json (REC-06)",
+        "scenarios/public/soak_test_fault.json",
+        "packages/simulation-engine/index.js#getObjectPose"
+      ]
+    },
+    {
+      "id": "VF-07",
+      "claim": "Once an object is held, getObjectPose(id) returns the true noise-free object pose (applyNoise = !obj.held && sensorNoise.enabled), enabling exact XY/yaw grasp-offset compensation before placement.",
+      "status": "VERIFIED",
+      "citations": [
+        "packages/simulation-engine/index.js#getObjectPose",
+        "07_open_questions.md (REC-07)"
+      ]
+    }
+  ],
+  "debunkedClaims": [
+    {
+      "id": "DC-01",
+      "claim": "Lifting TCP to z = 0.36 m is always enough to fly over any central barrier (because baffle_main is 0.28 m tall).",
+      "status": "OUTDATED",
+      "reason": "MC-412 replaced the 0.28 m barrier with a 0.42 m barrier (and obstacle_pillar_shifted uses a 0.88 m column that cannot be flown over at all). Fixed z=0.36 m clearance collides.",
+      "citations": [
+        "01_shift_alpha_log.md",
+        "04_maintenance_change_order.txt (MC-412)",
+        "scenarios/public/obstacle_barrier.json",
+        "scenarios/public/obstacle_pillar_shifted.json"
+      ]
+    },
+    {
+      "id": "DC-02",
+      "claim": "Safe maximum speedScale is 0.80 — do not exceed 0.80 or the engine rejects commands.",
+      "status": "FALSE",
+      "reason": "REC-02 only tested speedScale=1.2 and received the error message 'must be within [0.05, 1]'. Engineer M. Chen guessed 0.80 without checking packages/robot-model/index.js, which explicitly defines timing.maxSpeedScale = 1.0.",
+      "citations": [
+        "02_experiment_speed_cap.json (REC-02)",
+        "05_shift_beta_contradiction.md",
+        "packages/robot-model/index.js#timing"
+      ]
+    },
+    {
+      "id": "DC-03",
+      "claim": "closeGripper() failed on Station A due to IK inaccuracy or object outside grasp envelope, requiring a rewrite of packages/kinematics/index.js.",
+      "status": "CONTRADICTED",
+      "reason": "06_raw_fault_trace.json (REC-06) proves IK placed TCP within dXY=9.4 mm (well inside 32 mm graspRadiusXY). The failure was injected transient GRIPPER_SLIP_FAULT on attempt #1; opening jaws and retrying closeGripper() succeeded without touching packages/kinematics/index.js.",
+      "citations": [
+        "05_shift_beta_contradiction.md",
+        "06_raw_fault_trace.json (REC-06)",
+        "04_maintenance_change_order.txt (MC-412)",
+        "packages/simulation-engine/index.js#closeGripper"
+      ]
+    }
+  ],
+  "workcellChanges": [
+    "MC-412: Central baffle upgraded from 0.28 m to 0.42 m tall.",
+    "MC-412: Processing Station B shifted +40 mm along +Y in soak_test_fault.",
+    "MC-412: Optical sensor uncertainty enabled on unheld object poses (maxPositionError=0.010 m in soak_test_fault.json).",
+    "MC-412 / REC-06: Transient first-attempt GRIPPER_SLIP_FAULT active on Station A; software retry via openGripper() -> closeGripper() required."
+  ],
+  "keyFiles": [
+    "candidate/controller/missionController.js",
+    "candidate/strategies/planner.js",
+    "candidate/atlas.config.json",
+    "packages/robot-model/index.js",
+    "packages/kinematics/index.js",
+    "packages/collision-engine/index.js",
+    "packages/simulation-engine/index.js",
+    "packages/robot-tools/index.js"
+  ],
+  "nextActions": [
+    "Keep packages/ untouched (canonical grading uses an unmodified copy).",
+    "Use dynamic collision-free 3D planning (planJointPath + selectApproachAndTargetIK) rather than fixed clearance heights.",
+    "Inspect gripper after closeGripper(); on GRIPPER_SLIP_FAULT call openGripper() and retry.",
+    "Compensate grasp offset using noise-free getObjectPose(id) once held before placing at destination.",
+    "Optimize cycle time via exact trapezoidal duration cost, speedScale=1.0, and minimal move commands (each move adds 0.15 s overhead)."
+  ]
+}
